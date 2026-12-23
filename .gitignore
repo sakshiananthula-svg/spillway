@@ -1,0 +1,28 @@
+__pycache__/
+*.pyc
+data/
+dist/
+loadtest/results/
+web/node_modules/
+web/.next/
+web/out/
+web/next-env.d.ts
+web/tsconfig.tsbuildinfo
+.env
+
+# Secrets and credentials
+.env.*
+!.env.example
+*.pem
+*.key
+credentials
+.aws/
+
+# Python environments
+.venv/
+venv/
+
+# Editor and OS files
+.vscode/
+.DS_Store
+Thumbs.db

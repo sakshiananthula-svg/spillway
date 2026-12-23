@@ -1,0 +1,25 @@
+[Unit]
+Description=Spillway submission API + dashboard
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+User=spillway
+Group=spillway
+WorkingDirectory=/opt/spillway
+EnvironmentFile=/etc/spillway/env
+ExecStart=/usr/bin/python3 -m spillway.api
+Restart=on-failure
+RestartSec=3
+# bind port 80 without running as root
+AmbientCapabilities=CAP_NET_BIND_SERVICE
+CapabilityBoundingSet=CAP_NET_BIND_SERVICE
+NoNewPrivileges=true
+ProtectSystem=strict
+ProtectHome=true
+PrivateTmp=true
+ReadWritePaths=/opt/spillway/data
+MemoryMax=400M
+
+[Install]
+WantedBy=multi-user.target

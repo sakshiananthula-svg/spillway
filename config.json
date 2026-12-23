@@ -1,0 +1,19 @@
+{
+  "mode": "local",
+  "region": "ap-south-1",
+  "queue_url": "",
+  "dlq_url": "",
+  "table_name": "spillway-jobs",
+  "visibility_timeout_s": 10,
+  "max_receive_count": 4,
+  "backoff_base_s": 1,
+  "backoff_max_s": 30,
+  "long_poll_s": 1,
+  "batch_size": 5,
+  "workers_min": 1,
+  "workers_max": 8,
+  "backlog_per_worker": 4,
+  "heartbeat": 1,
+  "failure_injection": 0.0,
+  "port": 8080
+}

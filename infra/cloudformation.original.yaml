@@ -1,0 +1,311 @@
+AWSTemplateFormatVersion: "2010-09-09"
+Description: >
+  Spillway (Project 12) - elastic async job execution with SQS buffering,
+  idempotent Lambda workers, a DynamoDB job table, a dead-letter queue and an
+  EC2-hosted submission API. Least-privilege IAM throughout.
+
+Parameters:
+  VisibilityTimeout:
+    Type: Number
+    Default: 60
+    Description: Seconds a received message stays hidden. Must exceed WorkerTimeout.
+  MaxReceiveCount:
+    Type: Number
+    Default: 4
+    Description: Deliveries before SQS moves a message to the DLQ.
+  WorkerTimeout:
+    Type: Number
+    Default: 50
+    Description: Lambda timeout in seconds (keep it below VisibilityTimeout).
+  WorkerMaxConcurrency:
+    Type: Number
+    Default: 10
+    MinValue: 2
+    Description: Elastic ceiling for the SQS event source mapping.
+  CodeBucket:
+    Type: String
+    Description: S3 bucket holding worker.zip and spillway-app.tar.gz (see infra/scripts/package.sh).
+  VpcId:
+    Type: AWS::EC2::VPC::Id
+    Description: VPC for the API instance (the default VPC is fine).
+  SubnetId:
+    Type: AWS::EC2::Subnet::Id
+    Description: A PUBLIC subnet in that VPC (auto-assign public IP on).
+  InstanceType:
+    Type: String
+    Default: t3.micro
+  LatestAmiId:
+    Type: AWS::SSM::Parameter::Value<AWS::EC2::Image::Id>
+    Default: /aws/service/ami-amazon-linux-latest/al2023-ami-kernel-default-x86_64
+  AllowedCidr:
+    Type: String
+    Default: 0.0.0.0/0
+    Description: Who may open the dashboard on port 80. Use your own IP/32 for a demo.
+  AdminToken:
+    Type: String
+    NoEcho: true
+    MinLength: 12
+    Description: Required for settings, DLQ actions and load tests on the dashboard.
+
+Resources:
+  # ---------------------------------------------------------------- queues
+  DeadLetterQueue:
+    Type: AWS::SQS::Queue
+    Properties:
+      QueueName: spillway-jobs-dlq
+      MessageRetentionPeriod: 1209600          # 14 days for triage
+      SqsManagedSseEnabled: true
+
+  JobQueue:
+    Type: AWS::SQS::Queue
+    Properties:
+      QueueName: spillway-jobs
+      VisibilityTimeout: !Ref VisibilityTimeout
+      ReceiveMessageWaitTimeSeconds: 20         # long polling
+      MessageRetentionPeriod: 345600            # 4 days
+      SqsManagedSseEnabled: true
+      RedrivePolicy:
+        deadLetterTargetArn: !GetAtt DeadLetterQueue.Arn
+        maxReceiveCount: !Ref MaxReceiveCount
+
+  DlqRedriveAllow:
+    Type: AWS::SQS::QueueInlinePolicy
+    Properties:
+      Queue: !Ref DeadLetterQueue
+      PolicyDocument:
+        Version: "2012-10-17"
+        Statement:
+          - Sid: DenyNonTls
+            Effect: Deny
+            Principal: "*"
+            Action: "sqs:*"
+            Resource: !GetAtt DeadLetterQueue.Arn
+            Condition: { Bool: { aws:SecureTransport: "false" } }
+
+  JobQueuePolicy:
+    Type: AWS::SQS::QueueInlinePolicy
+    Properties:
+      Queue: !Ref JobQueue
+      PolicyDocument:
+        Version: "2012-10-17"
+        Statement:
+          - Sid: DenyNonTls
+            Effect: Deny
+            Principal: "*"
+            Action: "sqs:*"
+            Resource: !GetAtt JobQueue.Arn
+            Condition: { Bool: { aws:SecureTransport: "false" } }
+
+  DlqAlarm:
+    Type: AWS::CloudWatch::Alarm
+    Properties:
+      AlarmName: spillway-dlq-not-empty
+      AlarmDescription: A job was dead-lettered. Open the Dead letters page.
+      Namespace: AWS/SQS
+      MetricName: ApproximateNumberOfMessagesVisible
+      Dimensions: [{ Name: QueueName, Value: !GetAtt DeadLetterQueue.QueueName }]
+      Statistic: Maximum
+      Period: 60
+      EvaluationPeriods: 1
+      Threshold: 0
+      ComparisonOperator: GreaterThanThreshold
+      TreatMissingData: notBreaching
+
+  # ---------------------------------------------------------------- table
+  JobTable:
+    Type: AWS::DynamoDB::Table
+    Properties:
+      TableName: spillway-jobs
+      BillingMode: PAY_PER_REQUEST
+      AttributeDefinitions:
+        - { AttributeName: job_id, AttributeType: S }
+        - { AttributeName: status, AttributeType: S }
+        - { AttributeName: created_at, AttributeType: N }
+        - { AttributeName: batch_id, AttributeType: S }
+      KeySchema:
+        - { AttributeName: job_id, KeyType: HASH }
+      GlobalSecondaryIndexes:
+        - IndexName: status-created_at
+          KeySchema:
+            - { AttributeName: status, KeyType: HASH }
+            - { AttributeName: created_at, KeyType: RANGE }
+          Projection: { ProjectionType: ALL }
+        - IndexName: batch_id-created_at
+          KeySchema:
+            - { AttributeName: batch_id, KeyType: HASH }
+            - { AttributeName: created_at, KeyType: RANGE }
+          Projection: { ProjectionType: ALL }
+      TimeToLiveSpecification: { AttributeName: ttl, Enabled: true }
+      PointInTimeRecoverySpecification: { PointInTimeRecoveryEnabled: true }
+      SSESpecification: { SSEEnabled: true }
+
+  # ---------------------------------------------------------------- worker (Lambda)
+  WorkerRole:
+    Type: AWS::IAM::Role
+    Properties:
+      RoleName: spillway-worker-role
+      AssumeRolePolicyDocument:
+        Version: "2012-10-17"
+        Statement:
+          - { Effect: Allow, Principal: { Service: lambda.amazonaws.com }, Action: sts:AssumeRole }
+      Policies:
+        - PolicyName: spillway-worker
+          PolicyDocument:
+            Version: "2012-10-17"
+            Statement:
+              - Sid: ConsumeMainQueue
+                Effect: Allow
+                Action: [sqs:ReceiveMessage, sqs:DeleteMessage, sqs:ChangeMessageVisibility, sqs:GetQueueAttributes]
+                Resource: !GetAtt JobQueue.Arn
+              - Sid: PermanentErrorsToDlq
+                Effect: Allow
+                Action: sqs:SendMessage
+                Resource: !GetAtt DeadLetterQueue.Arn
+              - Sid: JobTable
+                Effect: Allow
+                Action: [dynamodb:GetItem, dynamodb:PutItem]
+                Resource: !GetAtt JobTable.Arn
+              - Sid: Logs
+                Effect: Allow
+                Action: [logs:CreateLogGroup, logs:CreateLogStream, logs:PutLogEvents]
+                Resource: !Sub arn:aws:logs:${AWS::Region}:${AWS::AccountId}:log-group:/aws/lambda/spillway-worker:*
+
+  WorkerLogs:
+    Type: AWS::Logs::LogGroup
+    Properties:
+      LogGroupName: /aws/lambda/spillway-worker
+      RetentionInDays: 14
+
+  WorkerFunction:
+    Type: AWS::Lambda::Function
+    DependsOn: WorkerLogs
+    Properties:
+      FunctionName: spillway-worker
+      Runtime: python3.12
+      Handler: handler.lambda_handler
+      Role: !GetAtt WorkerRole.Arn
+      Timeout: !Ref WorkerTimeout
+      MemorySize: 256
+      Code: { S3Bucket: !Ref CodeBucket, S3Key: worker.zip }
+      Environment:
+        Variables:
+          SPILLWAY_MODE: aws
+          SPILLWAY_REGION: !Ref AWS::Region
+          SPILLWAY_QUEUE_URL: !Ref JobQueue
+          SPILLWAY_DLQ_URL: !Ref DeadLetterQueue
+          SPILLWAY_TABLE_NAME: !Ref JobTable
+          SPILLWAY_VISIBILITY_TIMEOUT_S: !Ref VisibilityTimeout
+          SPILLWAY_MAX_RECEIVE_COUNT: !Ref MaxReceiveCount
+          SPILLWAY_BACKOFF_BASE_S: "2"
+          SPILLWAY_BACKOFF_MAX_S: "120"
+
+  WorkerTrigger:
+    Type: AWS::Lambda::EventSourceMapping
+    Properties:
+      EventSourceArn: !GetAtt JobQueue.Arn
+      FunctionName: !Ref WorkerFunction
+      BatchSize: 5
+      MaximumBatchingWindowInSeconds: 1
+      FunctionResponseTypes: [ReportBatchItemFailures]
+      ScalingConfig: { MaximumConcurrency: !Ref WorkerMaxConcurrency }
+
+  # ---------------------------------------------------------------- API (EC2)
+  ApiRole:
+    Type: AWS::IAM::Role
+    Properties:
+      RoleName: spillway-api-role
+      AssumeRolePolicyDocument:
+        Version: "2012-10-17"
+        Statement:
+          - { Effect: Allow, Principal: { Service: ec2.amazonaws.com }, Action: sts:AssumeRole }
+      ManagedPolicyArns:
+        - arn:aws:iam::aws:policy/AmazonSSMManagedInstanceCore   # Session Manager instead of SSH
+      Policies:
+        - PolicyName: spillway-api
+          PolicyDocument:
+            Version: "2012-10-17"
+            Statement:
+              - Sid: ProduceAndTune
+                Effect: Allow
+                Action: [sqs:SendMessage, sqs:GetQueueAttributes, sqs:SetQueueAttributes]
+                Resource: !GetAtt JobQueue.Arn
+              - Sid: DlqTriage
+                Effect: Allow
+                Action: [sqs:ReceiveMessage, sqs:DeleteMessage, sqs:GetQueueAttributes]
+                Resource: !GetAtt DeadLetterQueue.Arn
+              - Sid: JobTable
+                Effect: Allow
+                Action: [dynamodb:GetItem, dynamodb:PutItem, dynamodb:DeleteItem, dynamodb:Query]
+                Resource: [!GetAtt JobTable.Arn, !Sub "${JobTable.Arn}/index/*"]
+              - Sid: CodeDownload
+                Effect: Allow
+                Action: s3:GetObject
+                Resource: !Sub arn:aws:s3:::${CodeBucket}/spillway-app.tar.gz
+
+  ApiProfile:
+    Type: AWS::IAM::InstanceProfile
+    Properties: { Roles: [!Ref ApiRole] }
+
+  ApiSecurityGroup:
+    Type: AWS::EC2::SecurityGroup
+    Properties:
+      GroupDescription: Spillway API - HTTP only, no SSH (use Session Manager)
+      VpcId: !Ref VpcId
+      SecurityGroupIngress:
+        - { IpProtocol: tcp, FromPort: 80, ToPort: 80, CidrIp: !Ref AllowedCidr }
+      SecurityGroupEgress:
+        - { IpProtocol: tcp, FromPort: 443, ToPort: 443, CidrIp: 0.0.0.0/0, Description: AWS APIs and package repos }
+
+  ApiInstance:
+    Type: AWS::EC2::Instance
+    Properties:
+      ImageId: !Ref LatestAmiId
+      InstanceType: !Ref InstanceType
+      IamInstanceProfile: !Ref ApiProfile
+      SubnetId: !Ref SubnetId
+      SecurityGroupIds: [!GetAtt ApiSecurityGroup.GroupId]
+      MetadataOptions: { HttpTokens: required, HttpEndpoint: enabled }
+      BlockDeviceMappings:
+        - DeviceName: /dev/xvda
+          Ebs: { VolumeSize: 8, VolumeType: gp3, Encrypted: true }
+      Tags: [{ Key: Name, Value: spillway-api }]
+      UserData:
+        Fn::Base64: !Sub |
+          #!/bin/bash
+          set -euxo pipefail
+          dnf install -y python3-pip
+          pip3 install boto3
+          useradd --system --home /opt/spillway --shell /sbin/nologin spillway || true
+          mkdir -p /opt/spillway/data /etc/spillway
+          aws s3 cp s3://${CodeBucket}/spillway-app.tar.gz /tmp/app.tgz
+          tar -xzf /tmp/app.tgz -C /opt/spillway
+          cat > /etc/spillway/env <<EOF
+          SPILLWAY_MODE=aws
+          SPILLWAY_REGION=${AWS::Region}
+          SPILLWAY_QUEUE_URL=${JobQueue}
+          SPILLWAY_DLQ_URL=${DeadLetterQueue}
+          SPILLWAY_TABLE_NAME=${JobTable}
+          SPILLWAY_VISIBILITY_TIMEOUT_S=${VisibilityTimeout}
+          SPILLWAY_MAX_RECEIVE_COUNT=${MaxReceiveCount}
+          SPILLWAY_LONG_POLL_S=20
+          SPILLWAY_PORT=80
+          SPILLWAY_RUN_WORKERS_IN_API=false
+          SPILLWAY_ADMIN_TOKEN=${AdminToken}
+          EOF
+          chmod 600 /etc/spillway/env
+          chown -R spillway:spillway /opt/spillway
+          cp /opt/spillway/infra/ec2/spillway-api.service /etc/systemd/system/
+          systemctl daemon-reload
+          systemctl enable --now spillway-api
+
+Outputs:
+  DashboardUrl:
+    Value: !Sub http://${ApiInstance.PublicDnsName}
+  QueueUrl:
+    Value: !Ref JobQueue
+  DeadLetterQueueUrl:
+    Value: !Ref DeadLetterQueue
+  TableName:
+    Value: !Ref JobTable
+  WorkerFunction:
+    Value: !Ref WorkerFunction

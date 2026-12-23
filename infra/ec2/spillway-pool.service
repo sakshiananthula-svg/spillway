@@ -1,0 +1,18 @@
+# OPTIONAL: run the elastic worker pool on EC2 instead of (or as well as) Lambda.
+# The instance role then also needs the permissions in infra/iam/worker-policy.json.
+[Unit]
+Description=Spillway elastic worker pool
+After=network-online.target
+
+[Service]
+User=spillway
+WorkingDirectory=/opt/spillway
+EnvironmentFile=/etc/spillway/env
+ExecStart=/usr/bin/python3 -m spillway.pool_main
+Restart=on-failure
+NoNewPrivileges=true
+ProtectSystem=strict
+PrivateTmp=true
+
+[Install]
+WantedBy=multi-user.target
